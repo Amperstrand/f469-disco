@@ -1,0 +1,69 @@
+# bench-broker HIL spike — just-in-time F469 access from a stateless VM.
+#
+# Flow: per-run OIDC token -> bench-broker lease request (owner approves
+# on the bench via `bench-lease approve`) -> labgrid exclusivity -> TLS
+# console relay -> REPL poke -> release. No secrets in this repo: the
+# only credential is the OIDC JWT GitHub mints for THIS run; the broker
+# CA is public material baked into the stateless runner VM.
+#
+# SECURITY: workflow_dispatch only (house doctrine: fork PR code never
+# runs on bench runners). The runner VM is disposable and holds no
+# reusable credentials.
+name: bench-hil-spike
+
+on:
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  f469-console:
+    runs-on: [self-hosted, bench-spike]
+    timeout-minutes: 20
+    env:
+      BROKER: https://ai-legion-small:8443
+      CA: /etc/bench-broker/ca.pem
+      PLACE: f469-specter-film
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: request just-in-time lease
+        run: |
+          set -eu
+          OIDC=$(curl -s -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=bench-broker" | jq -r .value)
+          curl -s --cacert "$CA" -X POST "$BROKER/v1/lease" \
+            -H "Authorization: Bearer $OIDC" \
+            -H 'Content-Type: application/json' \
+            -d "{\"place\": \"$PLACE\"}" > lease.json
+          jq . < lease.json
+
+      - name: wait for owner approval + hardware
+        run: |
+          set -eu
+          for i in $(seq 1 40); do
+            ST=$(jq -r .status < lease.json)
+            case "$ST" in
+              active)   echo "lease active after ${i} polls"; exit 0 ;;
+              denied)   echo "DENIED: $(jq -r .denied_reason < lease.json)"; exit 1 ;;
+              pending)  sleep 10
+                        curl -s --cacert "$CA" "$BROKER/v1/lease/$(jq -r .lease_id lease.json)" \
+                          -H "X-Lease-Token: $(jq -r .token lease.json)" > lease.json ;;
+              *)        echo "unexpected status: $ST"; exit 1 ;;
+            esac
+          done
+          echo "timed out waiting for approval/hardware"; exit 1
+
+      - name: poke the F469 console through the relay
+        run: python3 hil/spike_console.py lease.json
+
+      - name: release the lease
+        if: always()
+        run: |
+          [ -f lease.json ] || exit 0
+          curl -s --cacert "$CA" -X DELETE \
+            "$BROKER/v1/lease/$(jq -r .lease_id lease.json)" \
+            -H "X-Lease-Token: $(jq -r .token lease.json)" || true
+          echo released
