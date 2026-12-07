@@ -13,6 +13,8 @@ name: bench-hil-spike
 
 on:
   workflow_dispatch:
+  push:
+    branches: [bench-broker-spike]
 
 permissions:
   id-token: write
